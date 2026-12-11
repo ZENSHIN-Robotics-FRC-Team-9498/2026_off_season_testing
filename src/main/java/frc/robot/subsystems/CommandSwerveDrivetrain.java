@@ -10,8 +10,14 @@ import com.ctre.phoenix6.Utils;
 import com.ctre.phoenix6.swerve.SwerveDrivetrainConstants;
 import com.ctre.phoenix6.swerve.SwerveModuleConstants;
 import com.ctre.phoenix6.swerve.SwerveRequest;
+import com.pathplanner.lib.auto.AutoBuilder;
+import com.pathplanner.lib.config.PIDConstants;
+import com.pathplanner.lib.config.RobotConfig;
+import com.pathplanner.lib.controllers.PPHolonomicDriveController;
 
 import edu.wpi.first.math.Matrix;
+import edu.wpi.first.math.VecBuilder;
+import edu.wpi.first.math.Vector;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
 import edu.wpi.first.math.numbers.N1;
@@ -19,11 +25,14 @@ import edu.wpi.first.math.numbers.N3;
 import edu.wpi.first.wpilibj.DriverStation;
 import edu.wpi.first.wpilibj.DriverStation.Alliance;
 import edu.wpi.first.wpilibj.Notifier;
+import edu.wpi.first.wpilibj.RobotBase;
 import edu.wpi.first.wpilibj.RobotController;
+import edu.wpi.first.wpilibj.smartdashboard.Field2d;
+import edu.wpi.first.wpilibj.smartdashboard.SmartDashboard;
 import edu.wpi.first.wpilibj2.command.Command;
 import edu.wpi.first.wpilibj2.command.Subsystem;
 import edu.wpi.first.wpilibj2.command.sysid.SysIdRoutine;
-
+import frc.robot.LimelightHelpers;
 import frc.robot.generated.TunerConstants.TunerSwerveDrivetrain;
 
 /**
@@ -132,6 +141,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         if (Utils.isSimulation()) {
             startSimThread();
         }
+
+        this.configurePathPlanner();
     }
 
     /**
@@ -156,6 +167,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         if (Utils.isSimulation()) {
             startSimThread();
         }
+
+        this.configurePathPlanner();
     }
 
     /**
@@ -188,6 +201,8 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
         if (Utils.isSimulation()) {
             startSimThread();
         }
+
+        this.configurePathPlanner();
     }
 
     /**
@@ -199,6 +214,23 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     public Command applyRequest(Supplier<SwerveRequest> request) {
         return run(() -> this.setControl(request.get()));
     }
+
+    public void updateVisionMeasurements() {
+        // --- LIMELIGHT SECTION (MegaTag2) ---
+        // dont worry, this works
+        final String limelightName = "limelight";
+        LimelightHelpers.SetRobotOrientation(limelightName,
+            this.getState().Pose.getRotation().getDegrees(), 0, 0, 0, 0, 0);
+
+        var llResult = LimelightHelpers.getBotPoseEstimate_wpiBlue_MegaTag2(limelightName);
+        
+        if (llResult.tagCount > 0) {
+            // Trust multi-tag (0.3m error) more than single tag (0.8m error)
+            Vector<N3> stdDevs = (llResult.tagCount > 1) ? VecBuilder.fill(0.3, 0.3, 0.3) : VecBuilder.fill(0.8, 0.8, 0.8);
+            this.addVisionMeasurement(llResult.pose, llResult.timestampSeconds, stdDevs);
+        }
+    }
+
 
     /**
      * Runs the SysId Quasistatic test in the given direction for the routine
@@ -241,7 +273,18 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                 m_hasAppliedOperatorPerspective = true;
             });
         }
+
+        SmartDashboard.putData("Field", m_field);
+        m_field.setRobotPose(getPose());
+
+        if(RobotBase.isSimulation()) {
+            return;
+        }
+
+        updateVisionMeasurements();
     }
+
+    private final Field2d m_field = new Field2d();
 
     private void startSimThread() {
         m_lastSimTime = Utils.getCurrentTimeSeconds();
@@ -301,5 +344,51 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     @Override
     public Optional<Pose2d> samplePoseAt(double timestampSeconds) {
         return super.samplePoseAt(Utils.fpgaToCurrentTime(timestampSeconds));
+    }
+
+    public Pose2d getPose() {
+        return this.getState().Pose;
+    }
+
+    public void resetPose(Pose2d pose) {
+        super.resetPose(pose);
+    }
+
+    private final SwerveRequest.ApplyRobotSpeeds autoRequest = new SwerveRequest.ApplyRobotSpeeds();
+
+    private void configurePathPlanner() {
+        RobotConfig config;
+        try {
+            config = RobotConfig.fromGUISettings();
+        } catch (Exception e) {
+            // Handle the error if the config fails to load
+            // This usually happens if you haven't opened the PathPlanner GUI yet
+            e.printStackTrace();
+            return;
+        }
+
+        AutoBuilder.configure(
+                () -> this.getState().Pose, // Supplier of current robot pose
+                this::resetPose, // Method to reset odometry
+                () -> this.getState().Speeds, // Supplier of current robot speeds
+                (speeds, feedforwards) -> this.setControl(
+                        autoRequest.withSpeeds(speeds)), // Consumer of ChassisSpeeds (Ignore feedforwards for now
+                                                         // unless using Torque control)
+                new PPHolonomicDriveController(
+                        new PIDConstants(5.0, 0.0, 0.0), // Translation PID (kP, kI, kD)
+                        new PIDConstants(5.0, 0.0, 0.0) // Rotation PID (kP, kI, kD)
+                ),
+                config, // The RobotConfig loaded from the GUI settings
+                () -> {
+                    // Boolean supplier that controls when the path will be mirrored for the red
+                    // alliance
+                    var alliance = DriverStation.getAlliance();
+                    if (alliance.isPresent()) {
+                        return alliance.get() == DriverStation.Alliance.Red;
+                    }
+                    return false;
+                },
+                this // Reference to this subsystem to set requirements
+        );
     }
 }
